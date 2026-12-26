@@ -1,0 +1,384 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+**LingoLove** is a real-time, phone-call-style, flirtatious language-learning app with persona switching and subscriptions. The app provides sub-1.5s conversational turns with viseme-synced avatar lip-sync for an immersive language learning experience.
+
+**Tech Stack:**
+- Mobile: React Native (Expo or bare)
+- Server: Node/TypeScript with Fastify
+- Database: Supabase (PostgreSQL with RLS)
+- Real-time: LiveKit (WebRTC)
+- Speech: Azure Speech Services (ASR/TTS with visemes) or Deepgram + ElevenLabs
+- Payments: Stripe subscriptions
+- Automations: n8n (optional)
+
+## Repository Structure
+
+```
+lingolove/
+  apps/
+    mobile/              # React Native app
+    server/              # Node/TS realtime orchestrator
+    admin-console/       # (optional) Next.js admin panel
+  packages/
+    shared/              # Shared types, validators, prompt templates
+  infra/
+    supabase/            # SQL schema, seed scripts, RLS policies
+    n8n/                 # Automation flows (json)
+```
+
+## Development Commands
+
+### Initial Setup
+
+**Install dependencies:**
+```bash
+pnpm install
+```
+
+**Scaffold mobile app:**
+```bash
+# Using Expo (recommended for fast iteration)
+pnpm create expo@latest apps/mobile
+
+# OR using bare React Native
+npx react-native init LingoLoveMobile --version 0.74
+cd apps/mobile
+```
+
+**Scaffold server:**
+```bash
+mkdir -p apps/server && cd apps/server
+pnpm init -y
+pnpm add fastify ws zod dotenv openai @supabase/supabase-js livekit-server-sdk @livekit/protocol
+pnpm add -D tsx typescript @types/node
+```
+
+**Install mobile dependencies:**
+```bash
+cd apps/mobile
+pnpm add @livekit/react-native-webrtc @react-native-async-storage/async-storage @supabase/supabase-js zustand jotai
+pnpm add react-native-reanimated react-native-gesture-handler react-native-mmkv
+```
+
+### Running the App
+
+**Start server (development):**
+```bash
+pnpm --filter server dev
+```
+
+**Start mobile (Expo):**
+```bash
+pnpm --filter mobile start
+```
+
+**Run both concurrently:**
+```bash
+./scripts/dev.sh
+```
+
+### Database Setup
+
+**Apply schema to Supabase:**
+1. Open your Supabase project SQL editor
+2. Paste the entire contents of `infra/supabase/schema.sql`
+3. Execute to create tables, RLS policies, triggers, and seed data
+
+**Seed personas manually:**
+```bash
+node scripts/seed_personas.js
+```
+
+### Testing
+
+**Run unit tests:**
+```bash
+pnpm test
+```
+
+**Test specific files:**
+```bash
+# Viseme scheduler tests
+pnpm vitest tests/visemeScheduler.test.ts
+
+# LLM function validation
+pnpm vitest tests/llmFunctions.test.ts
+
+# Subscription flow
+pnpm vitest tests/subscriptionFlow.test.ts
+```
+
+## Architecture & Key Concepts
+
+### Realtime Voice Pipeline (Target: ≤1.5s latency)
+
+The core conversation loop follows this sequence:
+
+1. **User speaks** → Mobile captures PCM audio
+2. **Stream to server** → WebSocket or WebRTC transport
+3. **ASR** → Azure Speech/Deepgram provides streaming transcripts
+4. **LLM orchestration** → OpenAI/Anthropic with function calling for control flow
+5. **TTS synthesis** → Azure Neural TTS emits audio chunks + viseme timestamps
+6. **Stream back** → Server multiplexes audio + viseme events to mobile
+7. **Lip-sync** → Mobile schedules mouth targets aligned to audio playback
+
+### Message Contracts
+
+**Client → Server (WebSocket):**
+```typescript
+interface ClientToServer {
+  kind: 'audio' | 'control';
+  audio?: ArrayBuffer;     // PCM/Opus frames
+  control?: { type: 'start'|'stop'|'candidate_selected'; payload?: any };
+}
+```
+
+**Server → Client (WebSocket):**
+```typescript
+interface ServerToClient {
+  kind: 'audio' | 'viseme' | 'caption' | 'event' | 'done';
+  audioBase64?: string;              // 20-80ms chunks
+  viseme?: { t: number; id: number };
+  caption?: { partial: boolean; text: string };
+  event?: { name: string; data?: any };
+}
+```
+
+### Viseme Lip-Sync
+
+- Maintain `audioStart` timestamp when first PCM frame is scheduled
+- For each viseme event `{t, id}`, schedule mouth target at `audioStart + t`
+- Tween between visemes (50-80ms) to avoid chatter
+- **Target skew:** ≤300ms between audio and mouth movement
+
+**2D MVP:** Use sprite mouth set (A/E/I/O/U + rest + closed) mapped from phoneme IDs
+
+**Optional 3D:** Unity Ready Player Me with ARKit blendshapes
+
+### LLM Function Calling
+
+The server uses function calling for conversation control:
+
+**`propose_rematch`** - Trigger persona switch flow:
+```json
+{
+  "n_candidates": 3,
+  "desired_styles": ["romantic", "playful"],
+  "target_language": "es-LA"
+}
+```
+
+**`plan_teach_turn`** - Structure teaching moments:
+```json
+{
+  "lesson_point": "subjunctive mood for wishes",
+  "prompt_to_user": "Tell me something you wish you could do",
+  "correction_style": "gentle_low_interruption"
+}
+```
+
+### Persona System
+
+**6 starter personas:**
+- Sofia (es-LA, female) - playful, teasing, uplifting
+- Maya (es-LA/en-US, female) - bilingual, sweet
+- Amélie (fr-FR, female) - romantic, confident
+- Diego (es-LA, male) - deep, flirtatious, patient
+- Julien (fr-FR, male) - velvet-voiced, poetic
+- Alex (en-US/es-LA, male) - bold, confident
+
+**Personas include:**
+- System prompts (in `packages/shared/src/prompts/persona.ts`)
+- Voice provider/ID mappings
+- Vibe tags for matching
+- Catchlines and portrait URLs
+
+**Current persona tracking:**
+- `user_profiles.current_persona_id` points to active tutor
+- `user_relationships` tracks history with each persona
+- Call `set_current_persona(uuid)` RPC to switch
+
+### Memory & Handoff
+
+When switching personas:
+- Store handoff snapshot in `memories` table (CEFR level, trouble words, correction style)
+- New persona receives compact memory slice for continuity
+- Server writes memory deltas after each session
+
+### Subscription Tiers
+
+**Free:**
+- 1 starter persona
+- Basic voice only
+
+**Premium ($14.99/mo):**
+- All 6 personas
+- Tone packs (Night Mode, Whisper Coaching)
+
+**Elite ($29.99/mo):**
+- All Premium features
+- Extended convos
+- Priority voice packs
+
+**Gating:**
+- `tier_entitlements` table maps features to tiers
+- Mobile checks subscription status before unlock
+- Stripe webhook updates `subscriptions` table, mirrored to `user_profiles.subscription`
+
+### Audit & Rematch Flow
+
+**Audit schedule:**
+- First audit at day 14 of relationship
+- Subsequent audits at increasing intervals
+- LLM assesses user sentiment and progress
+
+**Rematch flow:**
+1. LLM proposes 3 candidates from `personas` table (filtered by language, tier, tags)
+2. Mobile shows RematchSheet with CandidateCard components
+3. User selects persona or chooses "Stay"
+4. Call `set_current_persona()` to update relationship
+5. New intro conversation begins
+
+### Security & RLS
+
+**Row Level Security enabled on:**
+- `user_profiles` - users read/update own
+- `user_relationships`, `sessions`, `messages` - own records only
+- `lesson_progress`, `pronunciation_scores`, `memories` - own data
+- `subscriptions`, `events` - own records
+
+**Public read (no RLS):**
+- `personas`, `voice_tone_packs`, `tier_entitlements`, `lessons`
+
+**Secrets:**
+- NEVER ship service role keys to mobile
+- Mobile uses `SUPABASE_ANON_KEY` only
+- All provider API keys (Azure, Stripe, OpenAI) server-side only
+
+## File Stubs to Create
+
+When implementing the app, create these files in order:
+
+### Server (`apps/server/src/`)
+1. `index.ts` - Fastify app with health check, CORS
+2. `rtc/token.ts` - LiveKit token minting
+3. `asr/index.ts` - Streaming ASR adapter (Azure/Deepgram)
+4. `llm/orchestrator.ts` - LLM function-calling planner
+5. `tts/azure.ts` - Azure TTS with viseme timestamps
+6. `stripe/webhook.ts` - Stripe event handler → DB sync
+
+### Mobile (`apps/mobile/src/`)
+1. `modules/supabase/client.ts` - Auth and DB helpers
+2. `modules/rtc/livekit.ts` - LiveKit room join/leave
+3. `modules/audio/visemeRenderer.ts` - Viseme scheduler
+4. `state/useSessionStore.ts` - Zustand store for session state
+5. `screens/CallScreen.tsx` - Main call UI
+6. `screens/RematchSheet.tsx` - Persona selection modal
+7. `screens/PaywallScreen.tsx` - Subscription upgrade
+8. `components/CandidateCard.tsx` - Persona preview card
+
+### Shared (`packages/shared/src/`)
+1. `types.ts` - Zod schemas for DB rows and messages
+2. `prompts/persona.ts` - System prompt templates
+
+## Environment Variables
+
+**Required for server (`.env`):**
+```
+PORT=8787
+SUPABASE_URL=
+SUPABASE_SERVICE_ROLE=
+LIVEKIT_URL=
+LIVEKIT_API_KEY=
+LIVEKIT_API_SECRET=
+AZURE_SPEECH_KEY=
+AZURE_SPEECH_REGION=
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+OPENAI_API_KEY=
+```
+
+**Required for mobile (`.env`):**
+```
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+LIVEKIT_URL=
+```
+
+## Content & Compliance
+
+**Tone guidelines:**
+- Flirtatious, uplifting, excited
+- Teacher-first (education is primary goal)
+- Non-explicit, store-compliant
+- Include AI disclosure in onboarding
+
+**Persona prompts must:**
+- Emphasize teaching through playful roleplay
+- Use gentle correction styles by default
+- Provide side-channel JSON for emotion/gesture hints
+- Maintain boundary between flirtatious and explicit
+
+## Performance Targets
+
+**Latency budget (turn):**
+- ASR latency: ≤400ms
+- LLM response: ≤500ms
+- TTS synthesis: ≤400ms
+- Network + buffering: ≤200ms
+- **Total target:** ≤1.5s median
+
+**Viseme sync:**
+- Max skew: 300ms between audio and mouth movement
+- Tween duration: 50-80ms per viseme transition
+
+**Logging:**
+- Log each pipeline stage duration to `events` table
+- Track `call_started`, `turn_complete`, `latency_exceeded` events
+
+## Acceptance Criteria (MVP)
+
+- [ ] User can start a call and receive reply within 1.5s
+- [ ] Avatar mouth matches speech with ≤300ms skew
+- [ ] Rematch flow shows 3 candidates; selection updates persona
+- [ ] Free tier limited to 1 persona; Premium unlocks all 6 + tone packs
+- [ ] Stripe checkout → webhook → tier upgrade works end-to-end
+- [ ] Analytics events fire for key milestones
+
+## Coding Standards
+
+- **TypeScript strict mode** enabled in all packages
+- **ESLint + Prettier** configured (see `.eslintrc.js`, `.prettierrc`)
+- **Zod validation** for all external payloads (WebSocket, API)
+- **Small modules:** Pure functions for viseme mapping, prompt assembly
+- **Unit tests** for:
+  - LLM function output validation
+  - Viseme scheduler accuracy
+  - Subscription tier gating logic
+
+## Alternative Providers
+
+If Azure Speech is unavailable:
+- **ASR:** Deepgram streaming API
+- **TTS:** ElevenLabs with timeline for viseme sync
+- Keep interfaces identical; swap adapters in `apps/server/src/asr/` and `apps/server/src/tts/`
+
+## Deployment
+
+**Server:**
+- Docker: `Dockerfile.server` included
+- Procfile for Heroku/Railway
+- Env vars via platform secrets
+
+**Mobile:**
+- Expo: `eas build` for managed workflow
+- Bare: Standard Xcode/Gradle builds
+
+**Database:**
+- Supabase project (cloud or self-hosted)
+- Run `infra/supabase/schema.sql` on first deploy
+- Migrations via Supabase CLI or manual SQL scripts
